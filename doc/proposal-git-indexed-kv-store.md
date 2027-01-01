@@ -753,7 +753,52 @@ subprocess on the hot path. The CLI is used only for maintenance (`gc`,
 
 GitKV sits between these. It is Git-native like Irmin, adds typed ordered secondary
 indexes with range-restricted diffs, and keeps every layout canonical so hashes can be
-compared across branches and replicas.
+compared across branches and replicas. The closest system, Dolt, is compared in
+detail below.
+
+### 12.1 GitKV compared with Dolt
+
+[Dolt](https://github.com/dolthub/dolt) is the closest existing system: a SQL database
+with Git-style version control (commit, branch, merge, diff, clone, push/pull). The two
+projects share the core idea, a content-addressed Merkle structure whose shape depends
+only on the data, so versions can be diffed cheaply. They make opposite choices about
+*where* that structure lives.
+
+| Dimension | Dolt | GitKV (this proposal) |
+|---|---|---|
+| **Storage format** | Its own chunk store of **Prolly trees** (content-defined chunked B-trees, from Noms) | **Native Git objects**: blobs, trees, commits in an ordinary Git repository |
+| **Is it a Git repository?** | No. It copies Git's *workflow* and command names; `git` cannot read a Dolt database | Yes. `git clone`, `git log`, `git show`, `git fsck` and any Git host work on it |
+| **Where to host** | DoltHub, DoltLab, or Dolt remotes on file/S3/GCS-style storage | Any Git host (GitHub, GitLab, Bitbucket, Gitea) or a plain bare repository (§8.1) |
+| **Query interface** | Full SQL: MySQL-compatible server and wire protocol (with a Postgres-compatible variant, Doltgres) | Library / service API: Get, Put, Scan, Diff, History (§8). SQL is a possible later layer |
+| **Data model** | Relational tables with typed schemas | Key-value, JSON documents and tables (§4), relational features lighter |
+| **Secondary indexes** | Yes, as Prolly trees, maintained by the SQL engine | Yes, as canonical radix tries of Git trees (§5.3, §5.6) |
+| **Balancing under skew** | Content-defined chunking balances nodes by construction | Bucket split/merge plus optional path compression (§5.3); needs benchmarking |
+| **Diff granularity** | Row- and cell-level, exposed as SQL system tables (e.g. `dolt_diff_<table>`) | Record-level, or field-level with exploded documents (§4.1); index-range diffs (§6.2) |
+| **History queries** | `AS OF` queries and system tables such as `dolt_log` and `dolt_history_<table>` | `at=` on every read (§6.1); `History(key)`; index-range history (§6.5) |
+| **Merge** | Built-in three-way merge at cell level, schema merge, conflicts surfaced as tables | `gitkv merge`: per-key or per-field data merge, index rebuild, constraint re-check (§6.4) |
+| **Browse without the tool** | Needs Dolt or DoltHub | Host web UI and plain `git` show readable files (see the ELI5 guide) |
+| **Write path / throughput** | Optimized storage engine built for OLTP-style use | Bounded by Git object writes; batching required (§7, §10) |
+| **Maturity** | Production system, actively developed, Apache-2.0 | Design proposal, no implementation yet |
+
+**Choose Dolt when** you want a versioned *SQL database* today: existing MySQL tools and
+drivers, joins and transactions with SQL semantics, cell-level merges and conflicts,
+and proven performance.
+
+**Choose GitKV when** being a real Git repository is the point:
+- data must live on an existing Git host and follow its permissions, pull requests,
+  webhooks and CI;
+- readers must be able to inspect and recover data with only `git`;
+- clients should read straight from the host's API with no database server (§8.1);
+- the data is mainly key-value or documents, not heavily relational.
+
+**What GitKV can learn from Dolt:**
+- **Prolly trees** are the main alternative index layout (§5.3). If bucketed radix
+  tries balance poorly on real data in the P3 benchmarks, a Prolly-tree layout encoded
+  as Git trees is the fallback.
+- **System-table style history views** ("diff of table X between A and B" as a
+  queryable result set) are a good model for the future query layer.
+- **Conflicts as data**: recording merge conflicts in a queryable structure, rather
+  than failing the merge, is a good pattern for `gitkv merge`.
 
 ---
 
