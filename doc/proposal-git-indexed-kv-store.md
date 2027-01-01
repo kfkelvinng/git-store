@@ -20,7 +20,8 @@ hash is the same in both versions.
 
 This proposal describes **GitKV**, a storage service that:
 
-1. Stores **key → value** records as Git blobs inside a structured tree layout.
+1. Stores **key → value** records, **JSON documents** and **tables** (§4.1–4.2) as Git
+   blobs inside a structured tree layout.
 2. Keeps **secondary indexes** on typed values (`int64`, `float64`, and later
    strings, timestamps and composite keys) as **additional Git trees in the same
    commit**. Data and indexes are then versioned together, atomically.
@@ -31,7 +32,8 @@ This proposal describes **GitKV**, a storage service that:
    (e.g. `sqlite.db`) into Git (§2.1).
 5. Can be **queried directly on a hosted Git service** (GitHub, GitLab, Gitea, …)
    without running a server of your own (§8.1).
-6. Stays a **plain Git repository**. You can `git clone`, `git log`, `git show`,
+6. Supports **tags and branches** of the whole database, with index-aware merges (§6.4).
+7. Stays a **plain Git repository**. You can `git clone`, `git log`, `git show`,
    replicate with `push`/`fetch`, and audit it with standard tooling.
 
 The central idea: **a Git tree is a sorted, persistent, hash-addressed map.** If we
@@ -163,6 +165,8 @@ Database  = Git repository (bare)
 Branch    = independent line of versions (refs/heads/<name>)
 Version   = commit id
 Record    = key (bytes) → value (typed document or scalar)
+Table     = named collection of records with a declared schema (§4.2)
+Tag       = named immutable version (refs/tags/<name>)
 Index     = (field path, type) → ordered multimap  value → {keys}
 ```
 
@@ -173,6 +177,48 @@ A value is either:
   e.g. `$.price` or `$.stats.score`.
 
 Scalar records can be indexed through the pseudo-field `$` (the value itself).
+
+### 4.1 JSON documents
+
+A document can be stored in one of two modes, chosen per collection in the schema:
+
+| Mode | Layout | Good for | Cost |
+|---|---|---|---|
+| **Whole-blob** (default) | One document = one blob: `data/48/6b/user%3A1001` | Small or medium documents that usually change together | Any edit rewrites the whole document blob |
+| **Exploded** | One document = one tree, one blob per leaf field: `data/48/6b/user%3A1001/name`, `…/address/city` | Large documents where single fields change | More objects per document, but you get **field-level diffs** ("only `address.city` changed") and **field-level merges** (two branches editing different fields don't conflict) |
+
+Documents are written in a **canonical serialization**: keys sorted, no insignificant
+whitespace, numbers in shortest round-trip form. Identical documents then always hash
+to the same blob and are stored once (see also §2.1).
+
+### 4.2 Tables
+
+A table is a named collection with a declared schema. Rows are documents keyed by the
+primary key:
+
+```
+_meta/tables/orders.json        # columns, types, primary key, indexes, constraints
+data/orders/3f/a2/10045         → {"customer":"c-17","id":10045,"total":99.5,"ts":...}
+idx/orders/total/...            → bfb8e00000000000_10045
+idx/orders/customer,ts/...      → composite index (customer, ts)
+```
+
+- **Columns** are top-level document fields. The schema declares their type,
+  nullability and default value.
+- **Constraints** are checked at commit time, inside the transaction:
+  - primary-key and `UNIQUE` constraints, by looking up the unique index;
+  - foreign keys, by looking up the referenced table's primary key.
+- **Joins** are index lookups. For example, "orders of customer `c-17`" is a
+  prefix scan on `idx/orders/customer,ts/`.
+- **Schema changes** (adding a column or an index) are ordinary commits. The schema
+  lives in the tree, so every version carries its own schema, and a diff can show
+  "schema changed and 3 rows changed" together.
+- **SQL:** a thin SQL layer can compile `WHERE`, `ORDER BY` and `LIMIT` into index
+  range scans. This is out of scope for v1 (see Non-goals).
+
+**Poor fit:** analytical scans (sums or `GROUP BY` over millions of rows). With one
+object per row, a columnar format such as Parquet is much faster. Committing such files
+to Git brings back the compression problems of §2.1.
 
 ---
 
@@ -331,6 +377,54 @@ is updated along the same O(depth) path. This stays canonical because it is a pu
 function of the subtree. It is off by default, since it adds one blob per touched
 directory.
 
+### 5.6 Indexing JSON fields and table columns
+
+Any field path, at any depth, or any table column can be indexed. Index declarations
+live in `_meta/schema.json` (or `_meta/tables/<name>.json`), so they are versioned
+with the data:
+
+```json
+{ "indexes": [
+  { "field": "$.age",          "type": "int64" },
+  { "field": "$.score",        "type": "float64" },
+  { "field": "$.address.city", "type": "string" },
+  { "field": "$.tags[*]",      "type": "string", "multi": true },
+  { "fields": ["$.customer", "$.ts"], "types": ["string", "timestamp"] },
+  { "field": "$.email",        "type": "string", "unique": true }
+]}
+```
+
+On every write, GitKV reads the value at the declared path, encodes it (§5.2), and
+writes `idx/<field>/…/<enc(value)>_<key>`. It removes the old entry in the **same
+commit** (§5.4), so an index never lags behind its data.
+
+| Kind | Example | Serves |
+|---|---|---|
+| Single field | `$.age` | `age = 35`, `30 ≤ age < 40`, results ordered by age |
+| Nested field | `$.address.city` | `city = "Oslo"`, prefix `city starts with "Os"` |
+| Multi-valued (array) | `$.tags[*]` | `"admin" in tags`. Each element gets its own entry; duplicate elements in one array collapse to one entry |
+| Composite | `(customer, ts)` | Equality on leading fields plus a range on the last one, e.g. `customer = "c-17"` ordered by `ts` |
+| Unique | `$.email` | As above, plus: a commit that would create a second entry with the same encoded value is rejected |
+| Table column | `orders.total` | Same as a document field, because a row is a document |
+
+**Edge cases:**
+- **Missing field / `null`:** by default the record is left out of that index.
+  Enabling `"nulls": true` adds an `idx/<f>/_null/` bucket so `IS NULL` queries work.
+- **Wrong type** (e.g. `"age": "thirty"` on an int64 index): the entry goes to
+  `idx/<f>/_untyped/` and the write succeeds. With `"strict": true`, the write is
+  rejected instead.
+- **Mixed int and float** in one field: declare the index as `float64`, or use a
+  `number` type that normalizes ints to float64. An int64 index stays exact.
+- **Strings:** ordering is by byte (UTF-8), not language-aware. For case-insensitive
+  lookup, use an *expression index* on `lower($.name)`.
+
+**Index lifecycle:**
+- `CreateIndex` is one commit: it backfills `idx/<field>/` from `data/` and updates
+  the schema.
+- `DropIndex` removes `idx/<field>/` in one commit. Data is never touched.
+- Because the layout is canonical, `Verify` can prove any index correct by rebuilding
+  it and comparing a single tree hash.
+
 ---
 
 ## 6. Versioning and "find versions between commits"
@@ -378,15 +472,98 @@ O(commits). We speed it up with:
 - an optional **history side-index** (`refs/gitkv/history`) that maps hot keys to their
   commit list. It is rebuilt incrementally.
 
-### 6.4 Branches and merges
+### 6.4 Tags, branches and merges
 
-- A **branch** is a zero-cost fork of the whole database, indexes included.
-- A **merge** is a three-way merge of the `data/` trees only (per key: take the
-  changed side; a conflict occurs when both sides changed the same key differently). Pluggable
-  resolvers: last-writer-wins, custom function, or fail.
-- **Indexes are never merged textually.** After `data/` is merged, the index entries
-  of the merged keys are recomputed (§5.4). The result is canonical, so it matches what
-  a fresh rebuild would produce.
+Tags and branches are ordinary Git refs, so they work on a GitKV database exactly as
+they do on code. Indexes and schema come along automatically, because they live in the
+same tree.
+
+**Tags are named, immutable snapshots:**
+
+```bash
+git tag -a v2027.01 -m "Catalog as published on Jan 1" main
+```
+
+```text
+DB.Get("sku:123", at="v2027.01")
+DB.Scan("price", 10, 20, at="v2027.01")
+DB.Diff("v2026.12", "v2027.01")
+```
+
+- A tag fixes exact data, indexes and schema. Queries at a tag run at full speed.
+- Annotated or GPG-signed tags record *who approved this dataset, and when*. On hosted
+  services, a tag can become a Release (§8.1).
+
+**Branches are zero-cost forks of the whole database:**
+
+```bash
+git branch experiment main       # O(1), copies nothing
+```
+
+```text
+txn = DB.Begin("experiment"); txn.Put(...); txn.Commit()   # main untouched
+DB.Diff("main", "experiment")                               # O(differences)
+```
+
+Uses: dev / staging / prod data lines, what-if bulk edits, data changes reviewed
+through pull requests, per-tenant or per-region variants of a base dataset.
+
+**Merges must go through GitKV.** Creating refs, checking out, diffing, pushing and
+fetching are all safe with plain Git. Merging, rebasing and cherry-picking are not:
+
+- **Why plain `git merge` is unsafe.** It would merge the `idx/` trees as if they were
+  text. Suppose one side split an index bucket into sub-trees (§5.3) while the other
+  added an entry to the unsplit bucket. Git then produces a file-vs-directory conflict,
+  or a non-canonical trie that silently disagrees with `data/`.
+- **What `gitkv merge` does:**
+  - **Data:** a three-way merge of `data/`, per key. In the exploded document mode
+    (§4.1) it merges per field, so edits to different fields don't conflict. A
+    conflict occurs only when both sides changed the same key (or field) differently.
+    Resolvers are pluggable: last-writer-wins, custom function, or fail.
+  - **Indexes are never merged textually.** The index entries of the merged keys are
+    recomputed (§5.4). The result is canonical, so it equals a fresh rebuild.
+  - **Constraints are re-checked on the merged result.** For example, if each branch
+    inserted a *different* record with `email = "a@x.com"`, each branch was valid, but
+    the merge violates the unique index. This is reported as a merge conflict, not
+    committed.
+- **Guardrails** against plain Git merges:
+  - A server-side `pre-receive` hook, or a CI job on hosted services, runs
+    `gitkv verify` and rejects any commit whose index hashes don't match a rebuild.
+  - Protected branches, so `main` only moves through reviewed merges.
+
+**Retention:** deleting a branch or tag makes its unique commits unreachable, and
+`git gc` eventually removes them. Tag every snapshot that must be kept.
+
+### 6.5 History and indexes work together
+
+History and indexing do not clash: every commit is a consistent snapshot of **both**
+`data/` and `idx/`.
+
+- **Old-version queries use the index as it was then.**
+  `Scan(idx, lo, hi, at=C2)` reads C2's index over C2's data, never today's index
+  over old data.
+- **Key history is unaffected.** `History(key)` follows the key's `data/` path, and
+  index entries live under a different path.
+- **Index history is a new capability.** A log restricted to an index path range
+  answers questions such as "when did `user:1001`'s age first exceed 40?" or "which
+  commits touched anything with `price < 20`?".
+- **Diffs cover both:** `data/` diffs give changed records, and `idx/` range diffs
+  give records that entered or left a value range (§6.2).
+
+Costs, and how to handle them:
+
+| Issue | Effect | Mitigation |
+|---|---|---|
+| Storage growth | Each commit also writes the index trees it touches, so history grows with the number of indexes | Batch writes into one commit (§7); pack delta compression of similar trees |
+| Covering-index noise | An index entry points to the record blob, so changing any field, even an unindexed one, repoints the entry. Index diffs then show "modified" entries whose value didn't change | Filter them out (the entry name, and so the value, is unchanged), or use key-only index entries (§13, question 2) |
+| Index created later | Commits before `CreateIndex` have no `idx/<field>/` | Fall back to a scan, or build a temporary index for that commit. It is canonical, so it can be cached by the commit's tree id |
+| Large `CreateIndex` commits | History shows thousands of added index entries | Cosmetic only: mark with a `GitKV-Op: create-index` commit trailer, and have log tooling hide it |
+| Purging a record from history | The record must disappear from every index at every commit | Index entries point to the same blob, so purge by blob id to remove both |
+
+**Rejected alternative:** keeping indexes on a separate ref (e.g. `refs/gitkv/index`)
+to keep data history "clean". Data and index would then update separately, not
+atomically, could disagree at a given commit, and would force old-version queries to
+rebuild indexes.
 
 ---
 
@@ -429,6 +606,10 @@ DB.History(key, branch?, limit?) → iterator<(VersionID, value)>
 DB.CreateIndex(field, type)   # one commit: builds idx/<field>, updates schema.json
 DB.DropIndex(field)
 DB.Verify(at?)                # rebuild-and-compare-hash check
+
+DB.Tag(name, at, message?)    # = git tag
+DB.Branch(name, from)         # = git branch
+DB.Merge(into, from, resolver) → VersionID | Conflicts   # data merge + index rebuild + constraint check
 ```
 
 A service wrapper (gRPC/HTTP) exposes the same operations. Replication uses standard
@@ -551,7 +732,7 @@ subprocess on the hot path. The CLI is used only for maintenance (`gc`,
 | **P2: Versioning API** | `at=` reads, pruned `Diff` (full and index-range), `History` with changed-path Bloom filters |
 | **P3: Operations** | Direct pack writing, tree cache, group commit, `gc` scheduling, metrics, benchmarks vs. SQLite/RocksDB on write and diff workloads |
 | **P3.5: Hosted backend** | Partial-clone reader; GitHub/GitLab/Gitea REST adapters for read, diff and CAS commit; immutable object cache |
-| **P4: Extensions** | String/timestamp/composite indexes, `_agg` nodes, branches + merge with resolvers, gRPC service, replication |
+| **P4: Extensions** | String/timestamp/composite/multi-valued/unique indexes, exploded documents, tables with constraints, `_agg` nodes, `gitkv merge` with resolvers + `pre-receive` verify hook, gRPC service, replication |
 
 **Test strategy:**
 - Property tests: for random operation sequences, the index root hash must equal the
