@@ -24,7 +24,9 @@ This proposal describes **GitKV**, a storage service that:
 3. Uses Git's tree diff to answer **"what changed between version A and B"**
    quickly. This works for the primary data and also *inside an index range*
    ("which records moved into `price ∈ [10, 20)` since yesterday?").
-4. Stays a **plain Git repository**. You can `git clone`, `git log`, `git show`,
+4. Avoids the compression and offset-shift problems of committing a database file
+   (e.g. `sqlite.db`) into Git (§2.1).
+5. Stays a **plain Git repository**. You can `git clone`, `git log`, `git show`,
    replicate with `push`/`fetch`, and audit it with standard tooling.
 
 The central idea: **a Git tree is a sorted, persistent, hash-addressed map.** If we
@@ -55,6 +57,66 @@ diffs, branches and replication for free.
 - A general SQL engine. GitKV offers get/put/delete, range scans on indexes, and
   diffs/history. A query layer can be built on top later.
 - Storing large binary objects (use Git LFS or external blob storage plus pointers).
+
+### 2.1 Why not just commit `sqlite.db` (or any database file) to Git?
+
+The obvious shortcut is to keep a regular embedded database (SQLite, LevelDB/RocksDB
+SSTs, a DuckDB file, …) and commit its file after every change. Git handles this badly.
+Git's object model only pays off when the *logical* change maps to a small *physical*
+change, and database files break that mapping in two ways:
+
+1. **Already-compressed data defeats Git's compression.** Every Git object is
+   zlib-compressed, and packfiles additionally store objects as *deltas* against similar
+   objects. If the database file (or its pages) is already compressed (RocksDB/LevelDB
+   blocks with Snappy/LZ4/Zstd, DuckDB and Parquet column chunks, encrypted SQLCipher
+   pages), then:
+   - zlib over compressed bytes gains almost nothing, and costs CPU on every write
+     and read;
+   - one logical change perturbs every compressed byte after it in that block, so two
+     versions look like unrelated random data and **delta compression finds nothing to
+     reuse**. Each version costs close to the full size of every touched block.
+
+2. **Data moves between offsets, and the moves are not clean.** Uncompressed formats
+   such as SQLite have a different problem. A single `INSERT`/`UPDATE` can trigger a
+   B-tree page split or rebalance, freelist reuse, overflow-page changes, or a
+   `VACUUM`/auto-vacuum that renumbers pages. Row bytes shift to new offsets and new
+   pages. Git's delta encoder can copy blocks from any offset in the base object, so a
+   *pure* move would delta reasonably well. In a database file, though, moved content
+   is interleaved with rewritten page headers, cell-pointer arrays, child page numbers
+   and checksums, so the reusable runs are short and fragmented. On top of that:
+   - Deltas are only computed when Git repacks, and only within a limited search
+     window (`pack.window`, `pack.depth`). Until then, **every commit stores the entire
+     file** as a new loose object.
+   - Files above `core.bigFileThreshold` (512 MiB by default) are **never
+     delta-compressed at all**, so each commit of a large database stores a full copy.
+   - Repacking large, similar binaries is memory- and CPU-hungry (delta search over
+     huge windows).
+
+Beyond compression, a committed database file gives up the features this proposal is
+after:
+
+| | `sqlite.db` committed to Git | GitKV |
+|---|---|---|
+| Unit Git sees | One opaque multi-MB/GB blob | Many small blobs and trees, one per record / index bucket |
+| Cost of changing 1 row | Whole new file object (until repacked, then an uncertain delta) | 1 blob + O(depth) small trees, exact |
+| Dedup across versions | Only what the delta search happens to find | Exact, by content hash, for every unchanged record and subtree |
+| `diff(v1, v2)` | Binary diff of the file: no row-level meaning; needs both DBs opened and compared in full | Pruned tree diff: O(changes), yields changed keys |
+| Point-in-time read | Check out / extract the whole file, then open it | Walk the tree at that commit; no extraction |
+| Merge two branches | Impossible without DB-specific tools (binary conflict) | Per-key three-way merge, indexes recomputed |
+| Secondary indexes versioned | Yes, but buried inside the same blob | Yes, as first-class diffable trees |
+| Inspect with plain Git | No (`git show` prints binary) | Yes (`git ls-tree`, `git show` a record) |
+
+GitKV avoids both compression problems by design:
+
+- **Records are stored uncompressed at the application layer** (JSON/MessagePack/CBOR),
+  so Git's zlib and delta compression work on bytes they can actually compress. Value
+  encoding must be deterministic (canonical key order, no embedded timestamps) so
+  identical records dedup to the same blob.
+- **There are no offsets.** The location of a record is its *name* in a tree, not a
+  byte position in a file. An insert never shifts other records; a split moves entries
+  between small tree objects whose unchanged children keep their hashes.
+- **Granularity is chosen, not inherited.** Each blob is one record and each tree is one
+  bounded bucket, so the physical change is always about the size of the logical change.
 
 ---
 
@@ -400,6 +462,7 @@ the cost per key falls to a few objects.
 | **Reading a tree loads the whole tree** | Bounded by fan-out and `B`; LRU cache of decoded trees keyed by object id (immutable, so always valid) |
 | **Unbounded history growth** | Retention policy: squash old history into checkpoint commits on an archive branch; shallow clones for replicas |
 | **Hot key / hot value buckets** (many records with the same value) | Duplicate values split by primary-key bytes after the value bytes are exhausted, so the trie stays bounded |
+| **Pre-compressed or encrypted values** bring back the §2.1 problem at the record level | Store values uncompressed and let Git's pack compression work; if values must be encrypted, expect no cross-version delta savings for them (record-level dedup still applies) |
 | **SHA-1** | Use `objectFormat=sha256` repositories where the library supports them |
 | **Throughput ceiling** | Target: thousands of records per second with batching on one branch, not OLTP rates. Shard by branch or by repository for more |
 | **Secrets / GDPR deletion** | Immutable history means deletes need history rewrites. Document this; support an offline "purge key from history" tool |
