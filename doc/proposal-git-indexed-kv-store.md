@@ -747,7 +747,7 @@ subprocess on the hot path. The CLI is used only for maintenance (`gc`,
 ## 12. Prior art
 
 - **Git's own object store**: hashed two-hex fan-out (`objects/ab/cdef…`).
-- **Dolt / Noms**: versioned SQL on Prolly trees (content-defined chunked B-trees).
+- **Dolt / Noms**: versioned SQL on Prolly trees (probabilistic B-trees with hash-chosen chunk boundaries).
 - **Irmin**: Git-compatible, branchable key-value store (OCaml).
 - **Datomic / XTDB**: immutable, time-travel databases with value indexes (not Git-based).
 
@@ -759,46 +759,58 @@ detail below.
 ### 12.1 GitKV compared with Dolt
 
 [Dolt](https://github.com/dolthub/dolt) is the closest existing system: a SQL database
-with Git-style version control (commit, branch, merge, diff, clone, push/pull). The two
-projects share the core idea, a content-addressed Merkle structure whose shape depends
-only on the data, so versions can be diffed cheaply. They make opposite choices about
-*where* that structure lives.
+you can branch, diff, merge and clone like a Git repository. The two projects share the
+core idea: a content-addressed Merkle structure that is **history-independent** (same
+data ⇒ same structure), so versions can be diffed by skipping equal hashes. They make
+opposite choices about *what the stored objects are*.
+
+*Dolt details verified on 2027-01-01 against the Dolt documentation
+(`dolthub.com/docs`: Prolly Trees, Remotes, Merge, Conflicts, Secondary Indexes,
+Querying History, System Tables, Latency benchmarks) and the `dolthub/dolt` and
+`dolthub/doltgresql` READMEs.*
 
 | Dimension | Dolt | GitKV (this proposal) |
 |---|---|---|
-| **Storage format** | Its own chunk store of **Prolly trees** (content-defined chunked B-trees, from Noms) | **Native Git objects**: blobs, trees, commits in an ordinary Git repository |
-| **Is it a Git repository?** | No. It copies Git's *workflow* and command names; `git` cannot read a Dolt database | Yes. `git clone`, `git log`, `git show`, `git fsck` and any Git host work on it |
-| **Where to host** | DoltHub, DoltLab, or Dolt remotes on file/S3/GCS-style storage | Any Git host (GitHub, GitLab, Bitbucket, Gitea) or a plain bare repository (§8.1) |
-| **Query interface** | Full SQL: MySQL-compatible server and wire protocol (with a Postgres-compatible variant, Doltgres) | Library / service API: Get, Put, Scan, Diff, History (§8). SQL is a possible later layer |
-| **Data model** | Relational tables with typed schemas | Key-value, JSON documents and tables (§4), relational features lighter |
-| **Secondary indexes** | Yes, as Prolly trees, maintained by the SQL engine | Yes, as canonical radix tries of Git trees (§5.3, §5.6) |
-| **Balancing under skew** | Content-defined chunking balances nodes by construction | Bucket split/merge plus optional path compression (§5.3); needs benchmarking |
-| **Diff granularity** | Row- and cell-level, exposed as SQL system tables (e.g. `dolt_diff_<table>`) | Record-level, or field-level with exploded documents (§4.1); index-range diffs (§6.2) |
-| **History queries** | `AS OF` queries and system tables such as `dolt_log` and `dolt_history_<table>` | `at=` on every read (§6.1); `History(key)`; index-range history (§6.5) |
-| **Merge** | Built-in three-way merge at cell level, schema merge, conflicts surfaced as tables | `gitkv merge`: per-key or per-field data merge, index rebuild, constraint re-check (§6.4) |
-| **Browse without the tool** | Needs Dolt or DoltHub | Host web UI and plain `git` show readable files (see the ELI5 guide) |
-| **Write path / throughput** | Optimized storage engine built for OLTP-style use | Bounded by Git object writes; batching required (§7, §10) |
+| **Storage format** | **Prolly trees** ("probabilistic B-trees", a structure from the Noms project) in a content-addressed block store. Chunk boundaries are picked by hashing, so the tree is history-independent. Chunks average ~4 KB, so every edit writes at least ~4 KB × tree depth | **Native Git objects**: one blob per record, Git trees as index buckets, ordinary commits |
+| **Is it a Git repository?** | No. It has Git-style *operations*, but its own storage format, and `git` cannot read its tables | Yes. `git clone`, `log`, `show`, `diff`, `fsck` and host web UIs work on the data itself |
+| **Git hosts** | **Yes, as a remote.** A Git repository on GitHub, GitLab or any SSH/HTTPS Git server (not Bitbucket) can back a Dolt remote. Dolt stores its *storage files* under a Git ref (default `refs/dolt/data`). That ref's Git history is reset periodically (default every 64 writes); Dolt's own commit history lives inside the storage. The host sees opaque chunks, not rows | **Yes, natively.** Records, indexes and commits *are* the Git history. The host UI shows readable files, and pull-request diffs show changed records (§8.1) |
+| **Other remotes** | DoltHub, DoltLab (self-hosted DoltHub), Hosted Dolt; filesystem, AWS (S3 + DynamoDB), S3-compatible, GCS, OCI, SSH, and `sql-server` remotesapi | Any Git remote; partial clone, or the host's REST API with no clone (§8.1) |
+| **Query interface** | Full SQL over the MySQL wire protocol (`dolt sql-server`); version control exposed as SQL procedures and system tables. Doltgres is a Postgres-compatible variant. Its status is inconsistent across sources (the Dolt docs page says pre-alpha, the Doltgres README declares 1.0), so check doltgres.com | Library / service API: Get, Put, Scan, Diff, History (§8). SQL is a possible later layer |
+| **Data model** | Relational tables, including JSON columns and keyless tables | Key-value, JSON documents and tables (§4); relational features lighter |
+| **Secondary indexes** | Prolly maps of index value → primary key, versioned with their table. Historical queries are as fast as current ones, and indexes are merged as part of a Dolt merge | Canonical radix tries of Git trees (§5.3, §5.6) whose leaves point to the record blob; recomputed rather than merged (§6.4) |
+| **Diff & history** | Cell-level; system tables `dolt_diff_<table>`, `dolt_history_<table>`, `dolt_log`; `SELECT … AS OF '<commit/branch/HEAD^2>'` | Record-level (field-level with exploded documents, §4.1); index-range diffs (§6.2); `at=` on every read (§6.1, §6.5) |
+| **Merge** | Three-way merge at the storage layer. Data merges cell by cell (a conflict only when the same row and column differ). Schema changes to different tables or columns merge cleanly. JSON cells merge by key. Conflicts are surfaced in `dolt_conflicts_<table>`. Merge commits have exactly two parents | `gitkv merge`: per-key or per-field data merge, index rebuild, constraint re-check (§6.4) |
+| **Browse without the tool** | Needs Dolt (then any MySQL client), or DoltHub/DoltLab's web UI | Plain `git` and any Git host UI (see the ELI5 guide) |
+| **Performance** | Dolt's published Sysbench results (Dolt 2.9.1) show it roughly on par with MySQL: about 10% faster on writes, 5% slower on reads, overall mean multiple 0.96 | Bounded by Git object writes; batching required (§7, §10). Not yet benchmarked |
 | **Maturity** | Production system, actively developed, Apache-2.0 | Design proposal, no implementation yet |
 
-**Choose Dolt when** you want a versioned *SQL database* today: existing MySQL tools and
-drivers, joins and transactions with SQL semantics, cell-level merges and conflicts,
-and proven performance.
+**Choose Dolt when** you want a versioned *SQL database* today: MySQL clients,
+drivers and ORMs, SQL transactions, cell-level merges with conflicts as tables, and
+MySQL-level performance. Dolt can even keep its remote on GitHub or GitLab, if what you
+need is "backed up to our Git host".
 
-**Choose GitKV when** being a real Git repository is the point:
-- data must live on an existing Git host and follow its permissions, pull requests,
-  webhooks and CI;
-- readers must be able to inspect and recover data with only `git`;
-- clients should read straight from the host's API with no database server (§8.1);
+**Choose GitKV when** the data must be *readable as Git*, not just stored in it:
+- reviewers should see changed records in the Git host's own pull-request diff, and
+  CI, webhooks and permissions should act on those files;
+- anyone must be able to inspect and recover the data with only `git`;
+- clients should query straight from the host's API or a partial clone, with no
+  database process (§8.1);
 - the data is mainly key-value or documents, not heavily relational.
 
 **What GitKV can learn from Dolt:**
-- **Prolly trees** are the main alternative index layout (§5.3). If bucketed radix
-  tries balance poorly on real data in the P3 benchmarks, a Prolly-tree layout encoded
-  as Git trees is the fallback.
-- **System-table style history views** ("diff of table X between A and B" as a
-  queryable result set) are a good model for the future query layer.
-- **Conflicts as data**: recording merge conflicts in a queryable structure, rather
-  than failing the merge, is a good pattern for `gitkv merge`.
+- **Prolly trees** are the main alternative index layout (§5.3). Dolt's numbers are a
+  benchmark target: ~4 KB average chunks, and a small, bounded chance that an edit
+  shifts a chunk boundary. If bucketed radix tries balance poorly on real data in P3, a
+  Prolly-tree layout encoded as Git trees is the fallback.
+- **History views as data**: `dolt_diff_<table>` and `dolt_history_<table>` are a good
+  model for a future query layer over `Diff` and `History`.
+- **Conflicts as data**: recording merge conflicts in a queryable structure
+  (`dolt_conflicts_<table>`) instead of failing the merge, and merging JSON values key
+  by key, are patterns to adopt in `gitkv merge`.
+- **Bounding storage growth**: Dolt's Git remotes reset the backing ref's history so
+  Git can garbage-collect old storage. GitKV can't do that, because its history *is* the
+  database history, but the retention and checkpoint policy in §10 addresses the same
+  problem.
 
 ---
 
