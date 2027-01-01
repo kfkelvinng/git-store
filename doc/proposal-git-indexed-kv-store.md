@@ -1,0 +1,457 @@
+# Proposal: GitKV: a versioned key-value store with secondary indexes, built on Git's object model
+
+| | |
+|---|---|
+| **Status** | Draft / Request for comments |
+| **Date** | 2027-01-01 |
+| **Scope** | Storage engine design: data layout, indexing, versioning, API |
+
+---
+
+## 1. Summary
+
+Git is already a **content-addressed, immutable, versioned database**. Each commit
+points to a Merkle tree, and two versions can be compared in time proportional to
+*what changed*, not to the size of the data. The comparison skips every subtree whose
+hash is the same in both versions.
+
+This proposal describes **GitKV**, a storage service that:
+
+1. Stores **key → value** records as Git blobs inside a structured tree layout.
+2. Keeps **secondary indexes** on typed values (`int64`, `float64`, and later
+   strings, timestamps and composite keys) as **additional Git trees in the same
+   commit**. Data and indexes are then versioned together, atomically.
+3. Uses Git's tree diff to answer **"what changed between version A and B"**
+   quickly. This works for the primary data and also *inside an index range*
+   ("which records moved into `price ∈ [10, 20)` since yesterday?").
+4. Stays a **plain Git repository**. You can `git clone`, `git log`, `git show`,
+   replicate with `push`/`fetch`, and audit it with standard tooling.
+
+The central idea: **a Git tree is a sorted, persistent, hash-addressed map.** If we
+encode index values so that *byte order equals numeric order*, a nested tree becomes
+a versioned radix tree (trie) that supports range scans and cheap snapshots, and can
+be diffed.
+
+---
+
+## 2. Motivation
+
+| Need | Typical solution | Pain |
+|---|---|---|
+| Point-in-time reads ("state as of v123") | MVCC DB, temporal tables | Retention is limited; old snapshots are expensive |
+| Audit trail / who changed what | Change-data-capture, separate audit log | Log and data can drift apart |
+| Fast diff between two versions | Full scan + compare | O(N) cost |
+| Branch / experiment on data | Copy the database | O(N) storage and time |
+| Replication / offline sync | Custom protocols | Complex |
+| Range query by value | Secondary index | Not versioned with the data |
+
+Git already solves the first five. The missing piece is **queries by value**. GitKV
+adds that piece with indexes that are *themselves Git trees*, so they get snapshots,
+diffs, branches and replication for free.
+
+### Non-goals
+
+- Competing with OLTP databases on write throughput (see §10).
+- A general SQL engine. GitKV offers get/put/delete, range scans on indexes, and
+  diffs/history. A query layer can be built on top later.
+- Storing large binary objects (use Git LFS or external blob storage plus pointers).
+
+---
+
+## 3. Background: why Git's tree is a good index substrate
+
+Git has four object types. GitKV uses three:
+
+- **blob**: raw bytes, addressed by `hash(content)`.
+- **tree**: a list of `(mode, name, object-id)` entries, **sorted by name**.
+- **commit**: points to one root tree plus parent commits, author, time and message.
+
+Properties we rely on:
+
+1. **Structural sharing (persistence).** Changing one leaf rewrites only the trees on
+   the path from that leaf to the root: O(depth) new objects. Every other subtree is
+   reused by hash. A snapshot costs about the size of the change.
+2. **Merkle diff with pruning.** `git diff-tree` compares two trees entry by entry and
+   **skips any subtree whose object id is the same on both sides**. Diff cost is
+   O(changed entries × depth), independent of the total key count.
+3. **Sorted entries.** Tree entries are kept in byte order of their names. (Git adds a
+   quirk: a directory compares as if its name ended in `/`. This is irrelevant when all
+   sibling names have the same fixed length, which our index layout guarantees.)
+4. **Deduplication.** Identical content is stored once. An index entry that points at
+   the *same blob* as the primary record costs zero extra blob storage.
+5. **Atomic publish.** A ref update (`refs/heads/main: old → new`) is a compare-and-swap.
+   Many keys and all their index changes become visible in one step.
+6. **Canonical hashes.** When the tree layout is a pure function of the data set, two
+   replicas holding the same data have the **same root hash**. Diffs across branches
+   and replicas are then as cheap as diffs along history.
+
+Property 6 is the main design constraint for the index layout (§5.3).
+
+---
+
+## 4. Data model
+
+```
+Database  = Git repository (bare)
+Branch    = independent line of versions (refs/heads/<name>)
+Version   = commit id
+Record    = key (bytes) → value (typed document or scalar)
+Index     = (field path, type) → ordered multimap  value → {keys}
+```
+
+A value is either:
+
+- a **scalar** (`int64`, `float64`, `string`, `bool`, `bytes`), or
+- a **document** (JSON / MessagePack / CBOR map). Indexes are declared on field paths,
+  e.g. `$.price` or `$.stats.score`.
+
+Scalar records can be indexed through the pseudo-field `$` (the value itself).
+
+---
+
+## 5. Repository layout
+
+Each commit's root tree looks like this:
+
+```
+/
+├── _meta/
+│   ├── schema.json          # index declarations, encoding version
+│   └── stats.json           # optional: counts per index (see §5.5)
+├── data/                    # primary store: key → record blob
+│   ├── 3f/
+│   │   └── a2/
+│   │       ├── user%3A1001  → blob {"name":"Ann","age":34,"score":7.5}
+│   │       └── user%3A2044  → blob {...}
+│   └── 9c/...
+└── idx/
+    ├── age/                 # int64 index on $.age
+    │   └── 80/00/00/00/00/00/00/
+    │       ├── 22_user%3A1001   → same blob as data/.../user%3A1001
+    │       └── 22_user%3A3310   → ...
+    └── score/               # float64 index on $.score
+        └── bf/f0/...
+```
+
+Keeping `schema.json` inside the tree means **index definitions are versioned with the
+data**. Checking out an old commit gives you the indexes that were valid at that time.
+
+### 5.1 Primary data tree (`data/`)
+
+- **Key escaping.** Tree entry names cannot contain `/` or NUL, and must not be `.`,
+  `..` or `.git`. Keys are percent-encoded (`%XX` for any byte outside
+  `[A-Za-z0-9._-]`; `.` is also escaped at the start of a name). The encoding is
+  reversible and preserves byte order.
+- **Fan-out.** The path prefix comes from `H = sha256(key)`: `data/H[0]/H[1]/<escaped-key>`
+  (two levels, 256 × 256 buckets). Git's own `objects/` directory uses the same scheme.
+  It spreads keys evenly, keeps each tree small (~N/65536 entries), and is canonical.
+  - At about 10⁸ keys, use three levels. The depth is fixed in `schema.json`, and
+    changing it is an explicit migration.
+- **Primary-key range scans** (e.g. `user:1000…user:2000`) are not served by `data/`,
+  because hashing destroys order. Declare a `string` index on the pseudo-field `$key`
+  when you need them.
+
+### 5.2 Order-preserving value encoding
+
+Index values are encoded to fixed-width byte strings whose **unsigned lexicographic
+order equals the natural order of the values**. We then write them in lowercase hex.
+Hex keeps byte order and gives tree-safe names.
+
+**int64** flips the sign bit:
+
+```
+enc(x) = uint64(x) XOR 0x8000_0000_0000_0000     (big-endian)
+
+   -1  → 7fffffffffffffff
+    0  → 8000000000000000
+   42  → 800000000000002a
+```
+
+**float64** (IEEE-754) uses the standard total-order trick:
+
+```
+b = bits(x)
+enc(x) = (b has sign bit set) ? NOT b : b XOR 0x8000_0000_0000_0000
+
+  -1.5 → 4007ffffffffffff
+   0.0 → 8000000000000000
+   1.5 → bff8000000000000
+  +Inf → fff0000000000000
+```
+
+Rules:
+- `-0.0` is canonicalized to `+0.0` before encoding, so the two zeros cannot produce
+  two different entries.
+- `NaN` is rejected by default (configurable: store it in a separate `idx/<f>/_nan/`
+  bucket).
+- Fields that mix types are handled per declared type. A value that doesn't match the
+  declared type is skipped and listed in `idx/<f>/_untyped/`, so the index stays total
+  and auditable.
+
+**Later types:** `timestamp` (int64 nanoseconds), `bool` (1 byte), `string` (escaped
+bytes with a `00` terminator, so prefixes sort first), and **composite** indexes
+(concatenated encodings, e.g. `(country, age)`).
+
+### 5.3 Index tree: a canonical bucketed radix trie
+
+A fixed number of levels (for example one directory per byte) breaks down on
+**skewed data**. Every small positive integer starts with `80 00 00 00 00 00 …`, so all
+such entries would land in one huge bucket.
+
+GitKV instead uses a **canonical bucketed radix trie** over the encoded value bytes:
+
+> A node at prefix `p` is a **leaf bucket** if the number of index entries whose
+> encoded value starts with `p` is ≤ `B` (default `B = 256`). Otherwise it is a
+> **directory** with one child per distinct next byte, named by 2 hex characters.
+
+This definition depends **only on the set of entries, not on insertion order**. The
+tree shape is therefore canonical, and property 6 (same data ⇒ same hash) holds.
+
+- **Leaf entry name:** `<remaining value hex>_<escaped primary key>`. Example: at path
+  `idx/age/80/00/00/00/00/00/00/`, the entry `22_user%3A1001` means `age = 34`,
+  `key = user:1001`.
+  Several keys with the same value sort together, ordered by key.
+- **Leaf entry target:** the **same blob id as the primary record**. This makes every
+  index a *covering index*: a range scan returns full records without a second lookup,
+  and dedup means it costs no extra blob storage.
+  (Option: point to the empty blob instead, if a later "value-free" index mode wants
+  to avoid coupling index trees to record contents.)
+- **Split / merge:** an insert that pushes a bucket above `B` splits it into children.
+  A delete that brings a directory's total down to `≤ B` collapses it back into one
+  bucket. Both are local, O(B) operations.
+- **Optional path compression:** a directory with a single child can store a
+  multi-byte name (e.g. `800000000000`) instead of a chain of single-child directories.
+  This shortens the depth for clustered data and stays canonical.
+
+**Range scan `lo ≤ v < hi`:** encode both bounds, then walk the trie depth-first in
+sorted order. Skip children whose prefix range lies entirely outside `[lo, hi)`. Stream
+every child that lies entirely inside without further comparison. Compare only at the
+two boundary paths. Cost: O(depth + result size).
+
+**Alternative considered:** *Prolly trees* (content-defined chunking, as used by
+Dolt/Noms) are also canonical and balance well. They need a custom node format,
+though, which loses the "plain Git tree you can browse" property. The bucketed radix
+trie is simpler and stays 100% native Git. It is the recommended starting point.
+
+### 5.4 Keeping indexes consistent
+
+Indexes are **derived data**, updated in the same commit as the records:
+
+```
+put(key, newValue):
+    old = get(key)                             # O(depth) read from data/
+    write blob(newValue)
+    set data/<fanout>/<key> → blob
+    for each index f in schema:
+        if old has f:    remove idx/f/<enc(old.f)>_<key>
+        if new has f:    insert idx/f/<enc(new.f)>_<key> → blob
+    # all changes build one new root tree → one commit
+```
+
+If a record's value changes but the indexed field doesn't, the index entry is still
+repointed to the new blob id (covering index). Its trie path doesn't change, so the
+rewrite is cheap.
+
+A `verify` command rebuilds every index from `data/` and compares root hashes. Because
+the layout is canonical, **a correct index has exactly the expected hash**, which makes
+consistency checking trivial.
+
+### 5.5 Aggregates (optional)
+
+Git trees store no counts. For fast `COUNT`/`MIN`/`MAX` over ranges, each trie
+directory can carry a small `_agg` blob (`count`, `min`, `max`, optionally `sum`). It
+is updated along the same O(depth) path. This stays canonical because it is a pure
+function of the subtree. It is off by default, since it adds one blob per touched
+directory.
+
+---
+
+## 6. Versioning and "find versions between commits"
+
+### 6.1 Snapshot reads
+
+Every read takes an optional `at` (commit id, branch, tag, or timestamp resolved
+through the commit-graph):
+
+```
+get(key, at=v)         → resolve v → root tree → data/…/key           O(depth)
+scan(idx, lo, hi, at)  → resolve v → root tree → idx/<f>/ trie walk   O(depth + k)
+```
+
+Old versions are exactly as fast as the latest one. Nothing is rebuilt or replayed.
+
+### 6.2 Diff between two versions
+
+```
+diff(v1, v2)                        # all changed keys
+diff(v1, v2, index=f, lo, hi)       # changes whose indexed value is in [lo, hi)
+```
+
+Both diffs walk the two trees together and **skip any subtree whose id is equal on
+both sides**:
+
+- On `data/` this gives the changed keys in O(changes × depth).
+- On `idx/f/`, restricted to the `[lo, hi)` prefix range, it yields entries that
+  **entered** the range (added), **left** it (removed), or changed within it (same name,
+  new blob id). Example: "which products got cheaper than $20 since last week" without
+  scanning the catalog.
+
+This is the property the proposal is built around. Git's Merkle tree makes
+version-to-version comparison proportional to the change, and putting indexes in the
+tree extends that to *value-based* questions.
+
+### 6.3 Key history
+
+"All versions of key K" would be `git log -- data/<fanout>/<K>`. A naive walk is
+O(commits). We speed it up with:
+
+- **commit-graph with changed-path Bloom filters**
+  (`git commit-graph write --reachable --changed-paths`), which lets most commits be
+  skipped without opening their trees, and
+- an optional **history side-index** (`refs/gitkv/history`) that maps hot keys to their
+  commit list. It is rebuilt incrementally.
+
+### 6.4 Branches and merges
+
+- A **branch** is a zero-cost fork of the whole database, indexes included.
+- A **merge** is a three-way merge of the `data/` trees only (per key: take the
+  changed side; a conflict occurs when both sides changed the same key differently). Pluggable
+  resolvers: last-writer-wins, custom function, or fail.
+- **Indexes are never merged textually.** After `data/` is merged, the index entries
+  of the merged keys are recomputed (§5.4). The result is canonical, so it matches what
+  a fresh rebuild would produce.
+
+---
+
+## 7. Transactions and concurrency
+
+- **Write path:** build new objects in memory (or in a write-ahead object buffer), then
+  write one commit and `update-ref <branch> <new> <expected-old>`. The ref CAS is the
+  commit point, which gives **serializable snapshots per branch**.
+- **Batching:** many puts in one transaction produce one commit. Shared tree paths are
+  rewritten once per batch, not once per key. This matters a lot for throughput (§10).
+- **Concurrent writers:** optimistic concurrency control. If the CAS fails, re-read the
+  new head. If the write sets don't overlap (compare `diff(base, newHead)` with our
+  touched keys), rebase our tree edits onto the new head and retry. Otherwise, report a
+  conflict.
+- **Single-writer mode** (recommended for v1): one process owns each branch and
+  serializes writes through a queue. Readers need no locks, because objects are
+  immutable.
+- **Durability:** objects are fsynced before the ref update (`core.fsync` in modern
+  Git, or handled in the library).
+
+---
+
+## 8. API sketch
+
+```text
+Open(repoPath) → DB
+
+DB.Begin(branch) → Txn
+Txn.Put(key, value)
+Txn.Delete(key)
+Txn.Commit(message, author) → VersionID        # CAS on branch ref
+
+DB.Get(key, at?) → value | NotFound
+DB.Scan(index, lo, hi, at?, limit?, reverse?) → iterator<(value, key, record)>
+DB.Count(index, lo, hi, at?)                      # O(depth) if _agg enabled
+
+DB.Diff(v1, v2, index?, lo?, hi?) → iterator<Change{key, kind, old, new}>
+DB.History(key, branch?, limit?) → iterator<(VersionID, value)>
+
+DB.CreateIndex(field, type)   # one commit: builds idx/<field>, updates schema.json
+DB.DropIndex(field)
+DB.Verify(at?)                # rebuild-and-compare-hash check
+```
+
+A service wrapper (gRPC/HTTP) exposes the same operations. Replication uses standard
+`git push`/`fetch` between nodes. Read replicas are plain clones.
+
+---
+
+## 9. Cost model
+
+Let `N` = number of records, `d` = trie depth (typically 3–5), `I` = number of
+indexes, `k` = result size, and `Δ` = number of changed entries between two versions.
+
+| Operation | Cost (object reads/writes) |
+|---|---|
+| `Get(key)` | ~3 tree reads + 1 blob |
+| `Put(key)` | 1 blob + ~3 data trees + `I × (d+1)` index trees + 1 commit (writes) |
+| `Scan(range)` | O(d + k) |
+| `Diff(v1, v2)` | O(Δ × d) regardless of N |
+| `Diff` restricted to index range | O(Δ_in_range × d) |
+| Snapshot / branch | O(1) |
+| Read old version | Same as latest |
+| Storage per version | O(Δ × d × I) tree objects (delta-compressed in packs) |
+
+Example: 2 indexes, depth 4. A single-key write creates about 1 blob + 3 + 2×5 + 1 ≈
+15 small objects. Batching 1,000 keys into one commit shares the upper levels, so
+the cost per key falls to a few objects.
+
+---
+
+## 10. Limitations and risks
+
+| Risk | Mitigation |
+|---|---|
+| **Write amplification**: each commit rewrites paths | Batch writes into one commit; use group-commit windows (e.g. 10–50 ms); keep `B` tuned so trees stay small |
+| **Loose-object explosion** | Write directly into packfiles (libgit2 packbuilder / gitoxide); schedule `git repack`/`gc`; keep a commit-graph |
+| **Reading a tree loads the whole tree** | Bounded by fan-out and `B`; LRU cache of decoded trees keyed by object id (immutable, so always valid) |
+| **Unbounded history growth** | Retention policy: squash old history into checkpoint commits on an archive branch; shallow clones for replicas |
+| **Hot key / hot value buckets** (many records with the same value) | Duplicate values split by primary-key bytes after the value bytes are exhausted, so the trie stays bounded |
+| **SHA-1** | Use `objectFormat=sha256` repositories where the library supports them |
+| **Throughput ceiling** | Target: thousands of records per second with batching on one branch, not OLTP rates. Shard by branch or by repository for more |
+| **Secrets / GDPR deletion** | Immutable history means deletes need history rewrites. Document this; support an offline "purge key from history" tool |
+
+---
+
+## 11. Implementation plan
+
+**Language/library:** Go + `go-git` *or* Rust + `gitoxide` (both can write objects and
+packs without a working tree). `libgit2` bindings are a fallback. No `git` CLI
+subprocess on the hot path. The CLI is used only for maintenance (`gc`,
+`commit-graph`).
+
+| Phase | Deliverable |
+|---|---|
+| **P0: Core KV** | Bare repository, hashed `data/` layout, key escaping, Get/Put/Delete, single-writer transactions, ref CAS |
+| **P1: Numeric indexes** | int64/float64 order-preserving encoding, canonical bucketed radix trie, Scan, index maintenance in Put/Delete, `Verify` |
+| **P2: Versioning API** | `at=` reads, pruned `Diff` (full and index-range), `History` with changed-path Bloom filters |
+| **P3: Operations** | Direct pack writing, tree cache, group commit, `gc` scheduling, metrics, benchmarks vs. SQLite/RocksDB on write and diff workloads |
+| **P4: Extensions** | String/timestamp/composite indexes, `_agg` nodes, branches + merge with resolvers, gRPC service, replication |
+
+**Test strategy:**
+- Property tests: for random operation sequences, the index root hash must equal the
+  hash of a from-scratch rebuild (this checks canonicality and consistency together).
+- Encoding tests: `a < b ⇔ enc(a) < enc(b)` for random and edge values (±0, ±Inf,
+  min/max int64, subnormals).
+- Diff tests: `Diff(v1, v2)` must equal a naive full-scan comparison.
+- Compatibility: `git fsck` passes on every produced repository.
+
+---
+
+## 12. Prior art
+
+- **Git's own object store**: hashed two-hex fan-out (`objects/ab/cdef…`).
+- **Dolt / Noms**: versioned SQL on Prolly trees (content-defined chunked B-trees).
+- **Irmin**: Git-compatible, branchable key-value store (OCaml).
+- **Datomic / XTDB**: immutable, time-travel databases with value indexes (not Git-based).
+
+GitKV sits between these. It is Git-native like Irmin, adds typed ordered secondary
+indexes with range-restricted diffs, and keeps every layout canonical so hashes can be
+compared across branches and replicas.
+
+---
+
+## 13. Open questions
+
+1. Default bucket size `B`: 256 vs. 1024. This trades tree-rewrite cost against depth;
+   benchmark it in P3.
+2. Covering index (point to the record blob) vs. key-only index (point to the empty
+   blob). Covering is faster to read, but it rewrites an index leaf whenever the record
+   changes.
+3. Should `_meta/stats.json` / `_agg` be part of the canonical tree, or kept in a side
+   ref so that enabling aggregates doesn't change data hashes?
+4. How should we expose timestamps as versions (commit time vs. a logical clock in
+   commit trailers)?
