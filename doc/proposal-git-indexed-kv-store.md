@@ -341,10 +341,10 @@ sorted order. Skip children whose prefix range lies entirely outside `[lo, hi)`.
 every child that lies entirely inside without further comparison. Compare only at the
 two boundary paths. Cost: O(depth + result size).
 
-**Alternative considered:** *Prolly trees* (content-defined chunking, as used by
-Dolt/Noms) are also canonical and balance well. They need a custom node format,
-though, which loses the "plain Git tree you can browse" property. The bucketed radix
-trie is simpler and stays 100% native Git. It is the recommended starting point.
+**Alternative layout:** *Prolly trees* (hash-chosen chunk boundaries, as used by
+Dolt/Noms) are also canonical, and they balance by entry count rather than by value
+bytes. They can be encoded as plain Git trees too. §5.7 describes that layout and
+compares it with this one. The bucketed radix trie is simpler and is the starting point.
 
 ### 5.4 Keeping indexes consistent
 
@@ -424,6 +424,110 @@ commit** (§5.4), so an index never lags behind its data.
 - `DropIndex` removes `idx/<field>/` in one commit. Data is never touched.
 - Because the layout is canonical, `Verify` can prove any index correct by rebuilding
   it and comparing a single tree hash.
+
+### 5.7 Alternative layout: Prolly trees encoded as Git trees
+
+The bucketed radix trie (§5.3) splits on **value bytes**, so its shape follows the
+distribution of the values. A *Prolly tree* (probabilistic B-tree, from Noms and used by
+Dolt; see §12.1) instead splits on **hash-chosen boundaries in the sorted entry
+sequence**, so its shape follows the *number* of entries, whatever their values. This
+section describes how to build one from ordinary Git trees. The result stays browsable
+and diffable with plain `git`, so the "it's just Git" property holds.
+
+#### Structure
+
+```
+idx/age/                                   ← root (internal node, a Git tree)
+├── 8000000000000001_user%3A0007!/         ← child covering [this name, next name)
+│   ├── 8000000000000001_user%3A0007!/     ← internal level (only when needed)
+│   │   ├── 8000000000000001_user%3A0007   → blob   ┐
+│   │   ├── 8000000000000001_user%3A0912   → blob   │ leaf chunk: ordinary
+│   │   └── …                                        ┘ index entries (§5.3)
+│   └── 800000000000001c_user%3A4410!/
+└── 8000000000000023_user%3A1001!/
+    └── …
+```
+
+- **Leaf chunks** are Git trees holding ordinary index entries (`<enc value>_<key>` →
+  record blob), with the same names as in §5.3.
+- **Internal nodes** are Git trees whose entries are sub-trees, each **named after the
+  first entry it contains**, plus a terminator (below). Child `i` covers the key range
+  `[name_i, name_{i+1})`, so lookups and range scans binary-search the sorted entry
+  names at each level.
+- Entry modes tell levels apart: a node whose entries are blobs is a leaf, and one whose
+  entries are trees is internal. There is no custom node format and no extra metadata
+  blob.
+
+**Naming rule (Git sort order).** Git compares a sub-tree's name as if it ended in `/`.
+With variable-length names, that reverses byte order whenever one name is a prefix of
+another and the next character sorts below `/` (0x2F). The escaped keys use `-`, `.` and
+`%`, which all do. Checked with `git mktree`: sub-trees `a` and `a-` are listed `a-`, `a`.
+The fix: **every internal child name ends in `!` (0x21)**, and the key escaping (§5.1)
+always percent-encodes `!` inside keys. Names become prefix-free, the trailing-`/` rule
+never matters, and Git's own order equals the byte order of the keys. With the same
+test, `a!` and `a-!` are listed in the correct order.
+
+#### Chunk boundaries
+
+Walk the sorted entries of a level from left to right. An entry **ends a chunk** when:
+
+```
+boundary(e) = H(level_seed ‖ name(e)) < threshold(size_so_far)
+```
+
+- **Only the entry *name* is hashed, never the blob id it points to.** Repointing a
+  covering-index entry to a new record version (§5.4) can therefore never move a
+  boundary. Only inserting or deleting an index entry can.
+- **Simple rule:** `threshold` is a constant giving probability `1/B` (e.g.
+  `B = 256`). Boundaries depend on each entry alone, so an edit only affects its own
+  chunk and, rarely, merges or splits it with a neighbour. Chunk sizes are geometrically
+  distributed (mean `B`, many small chunks and a long tail).
+- **Size-aware rule** (what Dolt does): `threshold` rises with the current chunk
+  size. This narrows the size distribution, at the cost of an occasional short *ripple*:
+  a boundary change can shift the next few boundaries until the sequence resynchronizes.
+  An optional hard maximum (e.g. `4B`) bounds the worst case.
+- Internal levels apply the same rule to their child names, with a different
+  `level_seed` per level. A level with a single chunk is the root.
+
+Both rules are pure functions of the sorted entry sequence. The tree is therefore
+**history-independent**: same entries ⇒ same Git trees ⇒ same root hash, the property
+§3 relies on.
+
+#### The same idea for `data/`
+
+A Prolly layout over the escaped primary keys would also replace the hashed fan-out in
+`data/` (§5.1). It balances just as well, **and it keeps keys in order**, so primary-key
+range scans (`user:1000 … user:2000`) would no longer need a separate `$key` index.
+
+#### Radix trie vs. Prolly tree
+
+| | Bucketed radix trie (§5.3, default) | Prolly tree in Git trees (§5.7) |
+|---|---|---|
+| Shape depends on | Distribution of value bytes | Number of entries only |
+| Skewed or clustered values (small ints, timestamps, sequential ids) | Deep single-child chains; needs path compression | Balanced by construction; depth ≈ log_B(N) |
+| Path from value | Derivable from value bytes (bucket depth still needs a walk) | Must binary-search each level |
+| Folder names | Value prefixes (`80/00/00/…`) | Full first entry of each chunk (`8000000000000023_user%3A1001!`). Arguably easier to read: "this folder starts at age 35" |
+| Cost of one edit | O(depth) trees; a split or merge is local at the B threshold | O(depth) trees; small chance of a boundary change (with a short ripple in the size-aware rule) |
+| Logical diff (`gitkv diff`) | Paths align by construction; simple pruned walk | Boundaries may differ between versions; needs a range-aligned walk (compare overlapping chunks, skip equal ids) |
+| Plain `git diff` | Entries change path only at splits and merges | Entries change path when a boundary shifts. Logical diff is unaffected, but raw Git output shows moves |
+| Name length | Short fixed-width names | Internal names are full keys; long primary keys make long names (Git itself has no limit, but checking out to a filesystem may) |
+| Implementation complexity | Low | Medium: boundary maintenance, misaligned diff, ripple handling |
+
+#### Decision
+
+The **radix trie stays the default for P1**. It is simpler, and its diffs align by path.
+The Prolly layout is built in **P3** behind the same index interface and is chosen per
+index in the schema:
+
+```json
+{ "field": "$.ts", "type": "timestamp", "layout": "prolly", "chunk": 256 }
+```
+
+Switching an index's layout is a rebuild commit, like `CreateIndex`. P3 benchmarks
+compare the two layouts on uniform, Zipf, clustered-timestamp and sequential-id data.
+The measures are depth, objects written per update, pack growth, range-scan cost, and
+diff cost between versions. Prolly becomes the default if it wins on skewed data
+without losing much on uniform data.
 
 ---
 
@@ -730,7 +834,7 @@ subprocess on the hot path. The CLI is used only for maintenance (`gc`,
 | **P0: Core KV** | Bare repository, hashed `data/` layout, key escaping, Get/Put/Delete, single-writer transactions, ref CAS |
 | **P1: Numeric indexes** | int64/float64 order-preserving encoding, canonical bucketed radix trie, Scan, index maintenance in Put/Delete, `Verify` |
 | **P2: Versioning API** | `at=` reads, pruned `Diff` (full and index-range), `History` with changed-path Bloom filters |
-| **P3: Operations** | Direct pack writing, tree cache, group commit, `gc` scheduling, metrics, benchmarks vs. SQLite/RocksDB on write and diff workloads |
+| **P3: Operations** | Direct pack writing, tree cache, group commit, `gc` scheduling, metrics, benchmarks vs. SQLite/RocksDB on write and diff workloads; Prolly-tree index layout (§5.7) and radix-vs-Prolly benchmarks on skewed data |
 | **P3.5: Hosted backend** | Partial-clone reader; GitHub/GitLab/Gitea REST adapters for read, diff and CAS commit; immutable object cache |
 | **P4: Extensions** | String/timestamp/composite/multi-valued/unique indexes, exploded documents, tables with constraints, `_agg` nodes, `gitkv merge` with resolvers + `pre-receive` verify hook, gRPC service, replication |
 
@@ -798,10 +902,9 @@ need is "backed up to our Git host".
 - the data is mainly key-value or documents, not heavily relational.
 
 **What GitKV can learn from Dolt:**
-- **Prolly trees** are the main alternative index layout (§5.3). Dolt's numbers are a
-  benchmark target: ~4 KB average chunks, and a small, bounded chance that an edit
-  shifts a chunk boundary. If bucketed radix tries balance poorly on real data in P3, a
-  Prolly-tree layout encoded as Git trees is the fallback.
+- **Prolly trees** are the alternative index layout, encoded as Git trees (§5.7).
+  Dolt's choices are reference points: ~4 KB average chunks, size-aware boundaries, and
+  a small, bounded chance that an edit shifts a boundary.
 - **History views as data**: `dolt_diff_<table>` and `dolt_history_<table>` are a good
   model for a future query layer over `Diff` and `History`.
 - **Conflicts as data**: recording merge conflicts in a queryable structure
@@ -825,3 +928,5 @@ need is "backed up to our Git host".
    ref so that enabling aggregates doesn't change data hashes?
 4. How should we expose timestamps as versions (commit time vs. a logical clock in
    commit trailers)?
+5. Prolly boundaries (§5.7): simple `1/B` rule or size-aware rule? Should `data/`
+   also move to a Prolly layout, to get ordered primary keys?
