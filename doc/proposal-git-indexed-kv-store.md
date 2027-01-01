@@ -6,6 +6,9 @@
 | **Date** | 2027-01-01 |
 | **Scope** | Storage engine design: data layout, indexing, versioning, API |
 
+> New to Git internals? Start with
+> [GitKV explained like you're five](eli5-how-gitkv-stores-your-data.md).
+
 ---
 
 ## 1. Summary
@@ -26,7 +29,9 @@ This proposal describes **GitKV**, a storage service that:
    ("which records moved into `price ∈ [10, 20)` since yesterday?").
 4. Avoids the compression and offset-shift problems of committing a database file
    (e.g. `sqlite.db`) into Git (§2.1).
-5. Stays a **plain Git repository**. You can `git clone`, `git log`, `git show`,
+5. Can be **queried directly on a hosted Git service** (GitHub, GitLab, Gitea, …)
+   without running a server of your own (§8.1).
+6. Stays a **plain Git repository**. You can `git clone`, `git log`, `git show`,
    replicate with `push`/`fetch`, and audit it with standard tooling.
 
 The central idea: **a Git tree is a sorted, persistent, hash-addressed map.** If we
@@ -429,6 +434,69 @@ DB.Verify(at?)                # rebuild-and-compare-hash check
 A service wrapper (gRPC/HTTP) exposes the same operations. Replication uses standard
 `git push`/`fetch` between nodes. Read replicas are plain clones.
 
+### 8.1 Serverless mode: query a database on your favourite Git host
+
+Every GitKV database is an ordinary Git repository, so **GitHub, GitLab, Bitbucket,
+Gitea/Forgejo or any other Git host can be the database server**. Users don't need
+to run GitKV as a service. The GitKV client library talks to the host directly, and
+the host provides storage, replication, access control and audit.
+
+Two ways for a client to read:
+
+1. **Git protocol with partial clone** (works with any host that supports protocol v2
+   partial clone, including GitHub and GitLab):
+   ```bash
+   git clone --bare --filter=blob:none https://host/org/db.git
+   ```
+   This downloads commits and trees (the indexes) but not record blobs. Blobs are
+   fetched on demand when a query returns them. `--filter=tree:0` goes further and
+   fetches trees lazily too. Queries then run locally against the partial repository.
+2. **The host's REST API, with no clone at all.** This suits browsers, serverless
+   functions and tiny clients. On GitHub, for example:
+   - `GET /repos/{owner}/{repo}/git/trees/{sha}` lists one tree (one index bucket or
+     fan-out level). GitKV walks the trie level by level with **non-recursive** calls.
+     Bounded bucket sizes (§5.3) keep every response small and well under the API's
+     truncation limits for recursive listings.
+   - `GET /repos/{owner}/{repo}/git/blobs/{sha}` fetches a record by id. Alternatively,
+     fetch the raw file at a ref and path.
+   - **Diff** is done client-side with the same pruned tree walk (§6.2), calling the
+     tree endpoint only for subtrees whose ids differ.
+
+Writes through the API use the host's low-level Git data endpoints. On GitHub:
+`POST /git/blobs` → `POST /git/trees` (with `base_tree`, so only changed paths are
+sent) → `POST /git/commits` → `PATCH /git/refs/heads/{branch}` with `force=false`.
+The ref update is rejected unless the new commit descends from the current head, so it
+acts as the **compare-and-swap** from §7. GitLab's "create commit with multiple
+actions" endpoint gives a similar atomic multi-file commit.
+
+**Caching is trivial and safe.** Objects are immutable and named by their hash, so any
+tree or blob fetched once can be cached forever (in memory, on disk, in a CDN, in
+browser storage). Only the branch → commit lookup ever needs refreshing. A query on
+a cached version usually makes **zero** network calls.
+
+What the host gives you for free:
+
+| Concern | Provided by the Git host |
+|---|---|
+| Authentication / authorization | Repo permissions, deploy keys, fine-grained tokens, org SSO |
+| Change notifications | Push webhooks: "the database changed, here are old/new commit ids" → run `Diff` |
+| Reviewed data changes | Pull/merge requests on a data branch; branch protection on `main` |
+| Integrity checks | CI (e.g. GitHub Actions) runs `gitkv verify` on every push |
+| Backups / replication | Host redundancy, plus every clone is a full backup |
+| Browsing | The host's web UI shows `data/` and `idx/` as folders of readable files |
+
+**Limits to respect:**
+- API rate limits (e.g. GitHub REST: 5,000 requests/hour for an authenticated user).
+  A point lookup costs ~depth calls cold and 0–1 warm, so caching is essential.
+- Host repository and push size limits, and per-file size limits. GitKV's small blobs
+  stay far below per-file limits, but total repository size still matters.
+- Latency is one HTTP round trip per uncached tree level. This is fine for
+  configuration, catalogs, reference data, datasets and audit-heavy workloads, not for
+  high-QPS OLTP.
+- Hosts' terms of service. Heavy automated traffic against a free public host may not
+  be acceptable. Large deployments should use a self-hosted Gitea/GitLab or a paid
+  plan.
+
 ---
 
 ## 9. Cost model
@@ -482,6 +550,7 @@ subprocess on the hot path. The CLI is used only for maintenance (`gc`,
 | **P1: Numeric indexes** | int64/float64 order-preserving encoding, canonical bucketed radix trie, Scan, index maintenance in Put/Delete, `Verify` |
 | **P2: Versioning API** | `at=` reads, pruned `Diff` (full and index-range), `History` with changed-path Bloom filters |
 | **P3: Operations** | Direct pack writing, tree cache, group commit, `gc` scheduling, metrics, benchmarks vs. SQLite/RocksDB on write and diff workloads |
+| **P3.5: Hosted backend** | Partial-clone reader; GitHub/GitLab/Gitea REST adapters for read, diff and CAS commit; immutable object cache |
 | **P4: Extensions** | String/timestamp/composite indexes, `_agg` nodes, branches + merge with resolvers, gRPC service, replication |
 
 **Test strategy:**
