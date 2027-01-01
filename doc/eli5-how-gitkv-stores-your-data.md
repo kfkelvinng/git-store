@@ -2,7 +2,7 @@
 
 You may use Git every day (`add`, `commit`, `push`) without ever looking inside the
 `.git` folder. This page explains, in plain words, what is in there and how GitKV uses
-it. It also shows that your records stay **readable and recoverable with ordinary Git
+it, including tables, branches and tags. It also shows that your records stay **readable and recoverable with ordinary Git
 commands**, even without GitKV installed.
 
 For the full design, see
@@ -138,7 +138,104 @@ Two copies of the same data therefore always look exactly alike.
 
 ---
 
-## 4. "Is my data being turned into spaghetti?" No. Here's why.
+## 4. Tables: one drawer per table
+
+A table is a labelled drawer of records, plus a note describing its columns.
+Here is real output from the same example repository, after adding an `orders` table:
+
+```console
+$ git ls-tree -r main -- _meta/tables data/orders idx/orders
+100644 blob 4824b560…   _meta/tables/orders.json
+100644 blob 13a92dc5…   data/orders/3f/a2/10045
+100644 blob 3a4c6357…   data/orders/9c/10/10046
+100644 blob 3a4c6357…   idx/orders/total/c028000000000000_10046
+100644 blob 13a92dc5…   idx/orders/total/c058e00000000000_10045
+
+$ git show main:_meta/tables/orders.json
+{"columns":{"id":"int64","customer":"string","total":"float64"},"primary_key":"id","indexes":[{"field":"$.total","type":"float64"}]}
+
+$ git show main:data/orders/9c/10/10046
+{"customer":"c-21","id":10046,"total":12}
+```
+
+How to read it:
+
+- **`_meta/tables/orders.json`** is the note on the drawer: the columns, their types,
+  the primary key (`id`) and which columns are indexed.
+- **Each row is one card**, named by its primary key (`10045`, `10046`) and written as
+  plain JSON. A table is not a special binary format. It's a drawer of readable cards
+  with a schema note attached.
+- **`idx/orders/total/`** is the "sorted by total" drawer. `c028000000000000` is `12.0`
+  and `c058e00000000000` is `99.5`, encoded so that alphabetical order is number
+  order. So `12.0` comes before `99.5`, just as in the listing. Again, each index entry
+  points to **the same card** as the row (`3a4c6357…`, `13a92dc5…`). It is not a copy.
+- **JSON documents** work the same way. A record can be a whole nested document, and
+  you can index any field inside it, such as `address.city` or every element of a
+  `tags` list.
+
+---
+
+## 5. Branches and tags: copies and bookmarks for the whole database
+
+A **branch** is a second sticky note pointing at the same photo. Nothing is copied.
+You can keep taking new photos on that branch while the other one stays exactly as it
+was. A **tag** is a sticky note that is *never moved*: a permanent bookmark on one
+photo.
+
+Here is real output: tag the current state as `v1`, create an `experiment` branch,
+and give order 10046 a 10% discount *only on the experiment*:
+
+```console
+$ git tag -a v1 -m "first published snapshot"
+$ git branch experiment
+  … (on experiment: total 12 → 10.8, committed) …
+
+$ git branch
+  experiment
+* main
+$ git tag
+v1
+
+$ git show main:data/orders/9c/10/10046          # main is untouched
+{"customer":"c-21","id":10046,"total":12}
+$ git show experiment:data/orders/9c/10/10046    # only the experiment changed
+{"customer":"c-21","id":10046,"total":10.8}
+$ git show v1:data/orders/9c/10/10046            # the bookmark never moves
+{"customer":"c-21","id":10046,"total":12}
+
+$ git diff --name-status main experiment         # exactly what the experiment did
+M   data/orders/9c/10/10046
+A   idx/orders/total/c02599999999999a_10046      ← now filed under 10.8
+D   idx/orders/total/c028000000000000_10046      ← no longer under 12.0
+```
+
+What this means for you:
+
+- **Creating a branch or tag is instant and free,** however big the database is.
+  Only the cards you change on a branch are new. Everything else is shared.
+- **Each branch has its own matching indexes.** The sorted drawer on `experiment`
+  already says 10.8, while `main`'s still says 12. You never get one branch's index
+  over another branch's data.
+- **Tags are for "the version we shipped".** Query `at="v1"` any time later and you
+  get exactly that data, indexes and schema.
+- **Comparing branches is a normal diff.** That also means data changes can be
+  reviewed in a pull request, just like code.
+
+> ⚠️ **One rule: merge with GitKV, not plain `git merge`.** Looking, branching,
+> tagging, diffing, pushing and fetching are all fine with plain Git. But a plain
+> `git merge` treats the sorted drawers in `idx/` as ordinary files, and it can
+> combine them wrongly, for example when one branch has split a drawer into
+> sub-drawers and the other hasn't. `gitkv merge` merges the records, then re-files
+> the index cards from scratch and re-checks rules such as "no two users with the
+> same email". Repositories can add a server check that rejects pushes whose indexes
+> don't match the data, so a wrong merge can't sneak in.
+
+> 🗑️ **Deleting a branch or tag** lets Git eventually clean up photos that nothing
+> else points to. Tag any version you want to keep forever.
+
+---
+
+## 6. "Is my data being turned into spaghetti?" No. Here's why.
 
 **Spaghetti** would mean your data ends up in a tangled, private binary format that
 only one program can untangle. GitKV avoids that on purpose:
@@ -151,6 +248,8 @@ only one program can untangle. GitKV avoids that on purpose:
 | "An update will overwrite my old data." | Nothing is overwritten. Every version is a photo you can go back to: `git show <commit>:data/…`. |
 | "Corruption could spread silently." | Every object is labelled by its own fingerprint, so damage is detectable: `git fsck` checks all of it. GitKV's `verify` rebuilds the indexes and checks they match exactly. |
 | "It only works on one computer / with one vendor." | It's a standard Git repository. Any Git tool or host (GitHub, GitLab, Gitea, a USB stick) can store, copy and read it. |
+| "Tables must be some binary format." | A table is a drawer of JSON cards plus a readable schema note (`_meta/tables/<name>.json`). |
+| "Branching the database will copy or tangle it." | A branch copies nothing; each branch has its own consistent data and indexes. Merges go through GitKV so the indexes stay correct. |
 | "Who changed this, and when?" | Every photo records author, time and message: `git log`. |
 
 One honest caveat: the `data/48/6b/` sub-drawer names come from a fingerprint, so
@@ -159,7 +258,7 @@ you can't guess a record's path by eye. You can still find it with
 
 ---
 
-## 5. Try it yourself (safe, read-only commands)
+## 7. Try it yourself (safe, read-only commands)
 
 ```bash
 git ls-tree HEAD
@@ -183,6 +282,22 @@ git diff --stat HEAD~10 HEAD
 
 ```bash
 git cat-file -p HEAD
+```
+
+```bash
+git branch -a
+```
+
+```bash
+git tag -n
+```
+
+```bash
+git diff --name-status main experiment
+```
+
+```bash
+git show HEAD:_meta/tables/orders.json
 ```
 
 ```bash
